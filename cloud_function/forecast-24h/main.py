@@ -60,6 +60,9 @@ LOAD_KEY = f"{ENERGY_PREFIX}/datasets/ct_load_5min_hourly_master.csv"
 LATEST_KEY = f"{ENERGY_PREFIX}/forecasts/latest.csv"
 HISTORY_PREFIX = f"{ENERGY_PREFIX}/forecasts/history"
 MASTER_KEY = f"{ENERGY_PREFIX}/datasets/forecasts_master.csv"
+# Final project ISO blend: ISO New England's own Connecticut forecast, saved every hour by scraper-isone
+ISO_FORECAST_KEY = f"{ENERGY_PREFIX}/datasets/isone_ct_forecast_master.csv"
+ISO_MAX_AGE_HOURS = 36         # an ISO forecast issued longer ago than this is too old to blend
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -102,6 +105,29 @@ def read_csv(bucket, key):
     if not blob.exists():
         return None
     return pd.read_csv(io.BytesIO(blob.download_as_bytes()))
+
+
+def iso_blend(bucket, targets, now, expected, low, high, weight):
+    """Final project ISO blend, switched on by "iso_blend_weight" in the model card (0 or missing = off).
+    expected = (1 - weight) x your model + weight x ISO New England's newest forecast for that hour.
+    Low and high move by the same amount, so your range keeps its width. Hours ISO has not forecast stay as they were."""
+    weight = min(max(float(weight), 0.0), 1.0)
+    table = read_csv(bucket, ISO_FORECAST_KEY)
+    if table is None or len(table) == 0:
+        return expected, low, high, {"iso_blend_hours": 0, "iso_blend_note": "no ISO forecast file yet"}
+    table["issued_at_utc"] = pd.to_datetime(table["issued_at_utc"], utc=True)
+    table["target_hour_utc"] = pd.to_datetime(table["target_hour_utc"], utc=True)
+    table["isone_forecast_mw"] = pd.to_numeric(table["isone_forecast_mw"], errors="coerce")
+    table = table[(table["issued_at_utc"] <= pd.Timestamp(now)) & table["isone_forecast_mw"].between(500, 10000)]
+    newest = table.sort_values("issued_at_utc").drop_duplicates("target_hour_utc", keep="last").set_index("target_hour_utc")
+    iso = newest["isone_forecast_mw"].reindex(targets).to_numpy(dtype=float)
+    age_hours = ((pd.Timestamp(now) - newest["issued_at_utc"].reindex(targets)).dt.total_seconds() / 3600).to_numpy(dtype=float)
+    use = ~np.isnan(iso) & (age_hours <= ISO_MAX_AGE_HOURS)
+    shift = np.where(use, weight * (iso - expected), 0.0)
+    info = {"iso_blend_weight": weight, "iso_blend_hours": int(use.sum()),
+            "iso_newest_issued_utc": newest["issued_at_utc"].max().isoformat() if len(newest) else None,
+            "iso_avg_shift_mw": round(float(np.mean(shift[use])), 1) if use.any() else 0.0}
+    return expected + shift, low + shift, high + shift, info
 
 
 def latest_weather(forecasts: pd.DataFrame) -> pd.DataFrame:
@@ -302,6 +328,14 @@ def run_once(dry_run: bool = False) -> dict:
     if low is None:
         low = np.full(len(preds), np.nan)
         high = np.full(len(preds), np.nan)
+    iso_info = {}
+    try:                         # a broken blend never costs you your own forecast: it stays as it was
+        iso_weight = float(card.get("iso_blend_weight", 0) or 0)
+        if iso_weight > 0:
+            preds, low, high, iso_info = iso_blend(bucket, targets, now, np.asarray(preds, dtype=float),
+                                                   np.asarray(low, dtype=float), np.asarray(high, dtype=float), iso_weight)
+    except Exception as err:
+        iso_info = {"iso_blend_hours": 0, "iso_blend_error": str(err)[:300]}
     out = pd.DataFrame({"issued_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "target_hour_utc": targets.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "lead_hours": np.arange(1, HOURS_AHEAD + 1),
@@ -318,6 +352,7 @@ def run_once(dry_run: bool = False) -> dict:
                "range_error": range_error,
                "filled_weather_values": filled_weather, "filled_load_values": filled_load}
     summary.update(pool_info)
+    summary.update(iso_info)
     if dry_run:
         summary["dry_run"] = True
         return summary
